@@ -576,11 +576,18 @@ static void process_set_config(tuh_xfer_t* xfer) {
 
   switch (state) {
     case CONFG_SET_IDLE: {
-      // Idle rate = 0 mean only report when there is changes
-      const uint16_t idle_rate = 0;
-      const uintptr_t next_state = (p_hid->itf_protocol != HID_ITF_PROTOCOL_NONE)
-                                   ? CONFIG_SET_PROTOCOL : CONFIG_GET_REPORT_DESC;
-      _hidh_set_idle(daddr, itf_num, idle_rate, process_set_config, next_state);
+      // Do NOT send SET_IDLE: desktop OSes don't, and some devices misbehave when they
+      // receive it. E.g. Logitech HS receivers (046d:c54d) honor idle rate 0 ("only
+      // report on change") for their periodic HID++ keepalive reports, then self-reset
+      // ~2s after the last delivered report -> endless disconnect/re-enumeration loop.
+      // Send SET_PROTOCOL only when a non-default (boot) protocol is requested;
+      // devices already default to report protocol per HID spec 7.2.6.
+      const uintptr_t next_state =
+          (p_hid->itf_protocol != HID_ITF_PROTOCOL_NONE && _hidh_default_protocol != HID_PROTOCOL_REPORT)
+              ? CONFIG_SET_PROTOCOL : CONFIG_GET_REPORT_DESC;
+      xfer->user_data = next_state;
+      xfer->result = XFER_RESULT_SUCCESS;
+      process_set_config(xfer);
       break;
     }
 
