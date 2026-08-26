@@ -482,6 +482,42 @@ void hcd_device_close(uint8_t rhport, uint8_t dev_addr) {
   }
 }
 
+// Write a ULPI PHY register through the vendor control interface (bounded wait: a hung PHY must
+// not hang us too).
+static bool ulpi_reg_write(dwc2_regs_t* dwc2, uint8_t reg, uint8_t value) {
+  enum { GPVNDCTL_REGWR = 1u << 22, GPVNDCTL_NEWREGREQ = 1u << 25, GPVNDCTL_VSTSDONE = 1u << 27 };
+  dwc2->gpvndctl = (uint32_t) value | ((uint32_t) reg << 16) | GPVNDCTL_REGWR | GPVNDCTL_NEWREGREQ;
+  for (uint32_t i = 0; i < 100000; i++) {
+    if (dwc2->gpvndctl & GPVNDCTL_VSTSDONE) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool hcd_deinit(uint8_t rhport) {
+  dwc2_regs_t* dwc2 = DWC2_REG(rhport);
+
+  // disable global interrupt and all sources
+  dwc2->gahbcfg &= ~GAHBCFG_GINT;
+  dwc2->gintmsk = 0;
+  dwc2->haintmsk = 0;
+
+  // port power off (clear W1C status bits as well)
+  dwc2->hprt = HPRT_W1_MASK;
+  dwc2->hprt = 0;
+
+  // ULPI PHY: request a PHY reset via Function Control (0x04) bit 5. Only meaningful with an
+  // external ULPI PHY; on a hung PHY/link this fails and we carry on with the core reset in
+  // hcd_init().
+  if (dwc2->gusbcfg & GUSBCFG_ULPI_UTMI_SEL) {
+    ulpi_reg_write(dwc2, 0x04, 0x20 | 0x40); // Reset + SuspendM (keep PHY awake)
+  }
+
+  tu_memclr(&_hcd_data, sizeof(_hcd_data));
+  return true;
+}
+
 // Port status for the application: connected (device present) and enabled (bus running).
 void hcd_port_status(uint8_t rhport, bool* connected, bool* enabled) {
   dwc2_regs_t* dwc2 = DWC2_REG(rhport);
