@@ -99,6 +99,7 @@ typedef struct {
     uint8_t halted_nyet : 1;
     uint8_t halted_sof_schedule : 1;
   };
+  uint8_t closing; // channel is being torn down (device closed): dealloc on HALTED, no completion
   uint8_t result;
 
   uint16_t xferred_bytes;  // bytes that accumulate transferred though USB bus for the whole hcd_edpt_xfer(), which can
@@ -449,10 +450,29 @@ tusb_speed_t hcd_port_speed_get(uint8_t rhport) {
 
 // HCD closes all opened endpoints belong to this device
 void hcd_device_close(uint8_t rhport, uint8_t dev_addr) {
-  (void) rhport;
+  dwc2_regs_t* dwc2 = DWC2_REG(rhport);
+  const uint8_t max_channel = DWC2_CHANNEL_COUNT(dwc2);
   for (uint8_t i = 0; i < (uint8_t) CFG_TUH_DWC2_ENDPOINT_MAX; i++) {
     hcd_endpoint_t* edpt = &_hcd_data.edpt[i];
     if (edpt->hcchar_bm.enable && edpt->hcchar_bm.dev_addr == dev_addr) {
+      // Release every channel still bound to this endpoint, otherwise they leak and channel_alloc()
+      // eventually fails. An enabled channel must be halted first (Programming Guide "Halting a
+      // Channel"); it is freed from the HALTED interrupt. The core halts channels even when the
+      // port is disabled/disconnected.
+      for (uint8_t ch_id = 0; ch_id < max_channel; ch_id++) {
+        hcd_xfer_t* xfer = &_hcd_data.xfer[ch_id];
+        if (xfer->allocated && xfer->ep_id == i) {
+          dwc2_channel_t* channel = &dwc2->channel[ch_id];
+          if (channel->hcchar & HCCHAR_CHENA) {
+            xfer->closing = 1;
+            channel->hcintmsk = HCINT_HALTED;
+            channel->hcchar |= HCCHAR_CHDIS | HCCHAR_CHENA;
+          } else {
+            channel->hcintmsk = 0;
+            channel_dealloc(dwc2, ch_id);
+          }
+        }
+      }
       tu_memclr(edpt, sizeof(hcd_endpoint_t));
     }
   }
@@ -1161,6 +1181,15 @@ static void handle_channel_irq(uint8_t rhport, bool in_isr) {
 
       const uint32_t hcint = channel->hcint;
       channel->hcint = hcint; // clear interrupt
+
+      if (xfer->closing) {
+        // channel torn down by hcd_device_close(): free it once halted, never complete the transfer
+        if (hcint & HCINT_HALTED) {
+          channel->hcintmsk = 0;
+          channel_dealloc(dwc2, ch_id);
+        }
+        continue;
+      }
 
       bool is_done = false;
       if (is_dma) {
