@@ -449,33 +449,58 @@ tusb_speed_t hcd_port_speed_get(uint8_t rhport) {
 }
 
 // HCD closes all opened endpoints belong to this device
-void hcd_device_close(uint8_t rhport, uint8_t dev_addr) {
-  dwc2_regs_t* dwc2 = DWC2_REG(rhport);
+// Release an endpoint entry and every channel still bound to it, otherwise they leak and
+// channel_alloc()/edpt_alloc() eventually fail. An enabled channel must be halted first
+// (Programming Guide "Halting a Channel"); it is freed from the HALTED interrupt. The core halts
+// channels even when the port is disabled/disconnected.
+static void edpt_close(dwc2_regs_t* dwc2, uint8_t ep_id) {
   const uint8_t max_channel = DWC2_CHANNEL_COUNT(dwc2);
-  for (uint8_t i = 0; i < (uint8_t) CFG_TUH_DWC2_ENDPOINT_MAX; i++) {
-    hcd_endpoint_t* edpt = &_hcd_data.edpt[i];
-    if (edpt->hcchar_bm.enable && edpt->hcchar_bm.dev_addr == dev_addr) {
-      // Release every channel still bound to this endpoint, otherwise they leak and channel_alloc()
-      // eventually fails. An enabled channel must be halted first (Programming Guide "Halting a
-      // Channel"); it is freed from the HALTED interrupt. The core halts channels even when the
-      // port is disabled/disconnected.
-      for (uint8_t ch_id = 0; ch_id < max_channel; ch_id++) {
-        hcd_xfer_t* xfer = &_hcd_data.xfer[ch_id];
-        if (xfer->allocated && xfer->ep_id == i) {
-          dwc2_channel_t* channel = &dwc2->channel[ch_id];
-          if (channel->hcchar & HCCHAR_CHENA) {
-            xfer->closing = 1;
-            channel->hcintmsk = HCINT_HALTED;
-            channel->hcchar |= HCCHAR_CHDIS | HCCHAR_CHENA;
-          } else {
-            channel->hcintmsk = 0;
-            channel_dealloc(dwc2, ch_id);
-          }
-        }
+  for (uint8_t ch_id = 0; ch_id < max_channel; ch_id++) {
+    hcd_xfer_t* xfer = &_hcd_data.xfer[ch_id];
+    if (xfer->allocated && !xfer->closing && xfer->ep_id == ep_id) {
+      dwc2_channel_t* channel = &dwc2->channel[ch_id];
+      if (channel->hcchar & HCCHAR_CHENA) {
+        xfer->closing = 1;
+        channel->hcintmsk = HCINT_HALTED;
+        channel->hcchar |= HCCHAR_CHDIS | HCCHAR_CHENA;
+      } else {
+        channel->hcintmsk = 0;
+        channel_dealloc(dwc2, ch_id);
       }
-      tu_memclr(edpt, sizeof(hcd_endpoint_t));
     }
   }
+  tu_memclr(&_hcd_data.edpt[ep_id], sizeof(hcd_endpoint_t));
+}
+
+void hcd_device_close(uint8_t rhport, uint8_t dev_addr) {
+  dwc2_regs_t* dwc2 = DWC2_REG(rhport);
+  for (uint8_t i = 0; i < (uint8_t) CFG_TUH_DWC2_ENDPOINT_MAX; i++) {
+    const hcd_endpoint_t* edpt = &_hcd_data.edpt[i];
+    if (edpt->hcchar_bm.enable && edpt->hcchar_bm.dev_addr == dev_addr) {
+      edpt_close(dwc2, i);
+    }
+  }
+}
+
+// Port status for the application: connected (device present) and enabled (bus running).
+void hcd_port_status(uint8_t rhport, bool* connected, bool* enabled) {
+  dwc2_regs_t* dwc2 = DWC2_REG(rhport);
+  const uint32_t hprt = dwc2->hprt;
+  *connected = (hprt & HPRT_CONN_STATUS) != 0;
+  *enabled = (hprt & HPRT_ENABLE) != 0;
+}
+
+// Drive port power (VBUS via PHY). Turning it off disconnects the device, which the stack
+// handles as a normal disconnect; turning it back on re-detects it.
+void hcd_port_power_set(uint8_t rhport, bool on) {
+  dwc2_regs_t* dwc2 = DWC2_REG(rhport);
+  uint32_t hprt = dwc2->hprt & ~HPRT_W1_MASK; // don't clear W1C status bits
+  if (on) {
+    hprt |= HPRT_POWER;
+  } else {
+    hprt &= ~HPRT_POWER;
+  }
+  dwc2->hprt = hprt;
 }
 
 //--------------------------------------------------------------------+
@@ -489,6 +514,18 @@ bool hcd_edpt_open(uint8_t rhport, uint8_t dev_addr, const tusb_desc_endpoint_t*
 
   hcd_devtree_info_t devtree_info;
   hcd_devtree_get_info(dev_addr, &devtree_info);
+
+  // An entry for this endpoint may still exist (e.g. address 0 control pipe re-opened by a
+  // repeated/aborted enumeration): close it first so it does not leak.
+  const uint8_t open_ep_num = tu_edpt_number(desc_ep->bEndpointAddress);
+  const uint8_t open_ep_dir = tu_edpt_dir(desc_ep->bEndpointAddress);
+  for (uint8_t i = 0; i < (uint8_t) CFG_TUH_DWC2_ENDPOINT_MAX; i++) {
+    const hcd_endpoint_t* e = &_hcd_data.edpt[i];
+    if (e->hcchar_bm.enable && e->hcchar_bm.dev_addr == dev_addr && e->hcchar_bm.ep_num == open_ep_num &&
+        (open_ep_num == 0 || e->hcchar_bm.ep_dir == open_ep_dir)) {
+      edpt_close(dwc2, i);
+    }
+  }
 
   // find a free endpoint
   const uint8_t ep_id = edpt_alloc();
@@ -1327,12 +1364,10 @@ static void handle_hprt_irq(uint8_t rhport, bool in_isr) {
       port0_enable(dwc2, speed);
     } else if (hprt_bm.conn_status) {
       // Port disabled by the core (babble / bus error) while the device is still attached: SOFs stop
-      // and nothing re-enables the port on its own. Drop the device and re-attach so the host stack
-      // resets the port and re-enumerates.
-      TU_LOG1("Port disabled while device connected, re-enumerating\r\n");
+      // and nothing re-enables the port on its own. Drop the device; the application can detect the
+      // connected-but-disabled port via hcd_port_status() and power-cycle it (hcd_port_power_set()).
+      TU_LOG1("Port disabled while device connected\r\n");
       hcd_event_device_remove(rhport, in_isr);
-      _hcd_data.attach_debounce = true;
-      hcd_event_device_attach(rhport, in_isr);
     }
   }
 
