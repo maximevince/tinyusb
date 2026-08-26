@@ -930,8 +930,11 @@ static bool handle_channel_in_slave(dwc2_regs_t* dwc2, uint8_t ch_id, uint32_t h
       channel_xfer_in_retry(dwc2, ch_id, hcint);
     }
   } else if (hcint & HCINT_DATATOGGLE_ERR) {
+    // Data toggle mismatch (device sent DATA0/DATA1 out of sequence). The packet is dropped by the
+    // core; halt the channel and retry the IN token via the HALTED path (same as NAK/NYET).
     xfer->err_count = 0;
-    TU_ASSERT(false);
+    channel->hcsplt_bm.split_compl = 0; // restart with start-split
+    channel_disable(dwc2, channel);
   }
   return is_done;
 }
