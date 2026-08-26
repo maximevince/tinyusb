@@ -43,24 +43,40 @@
 //--------------------------------------------------------------------
 //
 //--------------------------------------------------------------------
-static void reset_core(dwc2_regs_t* dwc2) {
+// Bounded wait: the reset handshake needs the PHY clock; with a dead/hung PHY it never completes
+// and an unbounded loop would hang the whole system.
+#define RESET_CORE_TIMEOUT 1000000u
+
+static bool reset_core(dwc2_regs_t* dwc2) {
+  uint32_t timeout;
+
   // reset core
   dwc2->grstctl |= GRSTCTL_CSRST;
 
   if ((dwc2->gsnpsid & DWC2_CORE_REV_MASK) < (DWC2_CORE_REV_4_20a & DWC2_CORE_REV_MASK)) {
     // prior v42.0 CSRST is self-clearing
-    while (dwc2->grstctl & GRSTCTL_CSRST) {}
+    timeout = RESET_CORE_TIMEOUT;
+    while (dwc2->grstctl & GRSTCTL_CSRST) {
+      if (--timeout == 0) return false;
+    }
   } else {
     // From v4.20a CSRST bit is write only, CSRT_DONE (w1c) is introduced for checking.
     // CSRST must also be explicitly cleared
-    while (!(dwc2->grstctl & GRSTCTL_CSRST_DONE)) {}
+    timeout = RESET_CORE_TIMEOUT;
+    while (!(dwc2->grstctl & GRSTCTL_CSRST_DONE)) {
+      if (--timeout == 0) return false;
+    }
     dwc2->grstctl =  (dwc2->grstctl & ~GRSTCTL_CSRST) | GRSTCTL_CSRST_DONE;
   }
 
-  while (!(dwc2->grstctl & GRSTCTL_AHBIDL)) {} // wait for AHB master IDLE
+  timeout = RESET_CORE_TIMEOUT;
+  while (!(dwc2->grstctl & GRSTCTL_AHBIDL)) { // wait for AHB master IDLE
+    if (--timeout == 0) return false;
+  }
+  return true;
 }
 
-static void phy_fs_init(dwc2_regs_t* dwc2) {
+static bool phy_fs_init(dwc2_regs_t* dwc2) {
   TU_LOG(DWC2_COMMON_DEBUG, "Fullspeed PHY init\r\n");
 
   uint32_t gusbcfg = dwc2->gusbcfg;
@@ -73,7 +89,7 @@ static void phy_fs_init(dwc2_regs_t* dwc2) {
   dwc2_phy_init(dwc2, GHWCFG2_HSPHY_NOT_SUPPORTED);
 
   // Reset core after selecting PHY
-  reset_core(dwc2);
+  TU_VERIFY(reset_core(dwc2)); // hung PHY: give up, caller may retry after a PHY/peripheral reset
 
   // USB turnaround time is critical for certification where long cables and 5-Hubs are used.
   // So if you need the AHB to run at less than 30 MHz, and if USB turnaround time is not critical,
@@ -84,9 +100,10 @@ static void phy_fs_init(dwc2_regs_t* dwc2) {
 
   // MCU specific PHY update post reset
   dwc2_phy_update(dwc2, GHWCFG2_HSPHY_NOT_SUPPORTED);
+  return true;
 }
 
-static void phy_hs_init(dwc2_regs_t* dwc2) {
+static bool phy_hs_init(dwc2_regs_t* dwc2) {
   uint32_t gusbcfg = dwc2->gusbcfg;
 
   // De-select FS PHY
@@ -130,7 +147,7 @@ static void phy_hs_init(dwc2_regs_t* dwc2) {
   dwc2_phy_init(dwc2, dwc2->ghwcfg2_bm.hs_phy_type);
 
   // Reset core after selecting PHY
-  reset_core(dwc2);
+  TU_VERIFY(reset_core(dwc2)); // hung PHY: give up, caller may retry after a PHY/peripheral reset
 
   // Set turn-around, must after core reset otherwise it will be clear
   // - 9 if using 8-bit PHY interface
@@ -141,6 +158,7 @@ static void phy_hs_init(dwc2_regs_t* dwc2) {
 
   // MCU specific PHY update post reset
   dwc2_phy_update(dwc2, dwc2->ghwcfg2_bm.hs_phy_type);
+  return true;
 }
 
 static bool check_dwc2(dwc2_regs_t* dwc2) {
@@ -204,9 +222,9 @@ bool dwc2_core_init(uint8_t rhport, bool is_highspeed, bool is_dma) {
   dwc2->gahbcfg &= ~GAHBCFG_GINT;
 
   if (is_highspeed) {
-    phy_hs_init(dwc2);
+    TU_VERIFY(phy_hs_init(dwc2));
   } else {
-    phy_fs_init(dwc2);
+    TU_VERIFY(phy_fs_init(dwc2));
   }
 
   /* Set HS/FS Timeout Calibration to 7 (max available value).
