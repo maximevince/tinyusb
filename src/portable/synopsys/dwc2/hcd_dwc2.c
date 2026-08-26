@@ -1296,8 +1296,14 @@ static void handle_hprt_irq(uint8_t rhport, bool in_isr) {
       // Port enable
       const tusb_speed_t speed = hprt_speed_get(dwc2);
       port0_enable(dwc2, speed);
-    } else {
-      // TU_ASSERT(false, );
+    } else if (hprt_bm.conn_status) {
+      // Port disabled by the core (babble / bus error) while the device is still attached: SOFs stop
+      // and nothing re-enables the port on its own. Drop the device and re-attach so the host stack
+      // resets the port and re-enumerates.
+      TU_LOG1("Port disabled while device connected, re-enumerating\r\n");
+      hcd_event_device_remove(rhport, in_isr);
+      _hcd_data.attach_debounce = true;
+      hcd_event_device_attach(rhport, in_isr);
     }
   }
 
