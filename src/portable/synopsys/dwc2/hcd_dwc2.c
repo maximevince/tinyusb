@@ -799,7 +799,7 @@ static void handle_rxflvl_irq(uint8_t rhport) {
       break;
 
     case GRXSTS_PKTSTS_HOST_DATATOGGLE_ERR:
-      TU_ASSERT(0, ); // maybe try to change DToggle
+      // handled in channel interrupt (HCINT_DATATOGGLE_ERR)
       break;
 
     case GRXSTS_PKTSTS_HOST_CHANNEL_HALTED:
