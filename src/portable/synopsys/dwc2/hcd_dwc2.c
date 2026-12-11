@@ -105,6 +105,8 @@ typedef struct {
   uint16_t xferred_bytes;  // bytes that accumulate transferred though USB bus for the whole hcd_edpt_xfer(), which can
                            // be composed of multiple channel_xfer_start() (retry with NAK/NYET)
   uint16_t fifo_bytes;     // bytes written/read from/to FIFO (may not be transferred on USB bus).
+  uint32_t rx_timestamp;   // tuh_rx_timestamp_cb() at the first IN data packet (valid if rx_timestamped)
+  bool rx_timestamped;
 } hcd_xfer_t;
 
 typedef struct {
@@ -878,6 +880,12 @@ static void handle_rxflvl_irq(uint8_t rhport) {
       TU_ASSERT(xfer->ep_id < CFG_TUH_DWC2_ENDPOINT_MAX,);
       hcd_endpoint_t* edpt = &_hcd_data.edpt[xfer->ep_id];
 
+      if (!xfer->rx_timestamped) {
+        // earliest point the data is known to have arrived (xfer is cleared on channel_alloc)
+        xfer->rx_timestamp = tuh_rx_timestamp_cb(rhport);
+        xfer->rx_timestamped = true;
+      }
+
       if (byte_count) {
         dfifo_read_packet(dwc2, edpt->buffer + xfer->xferred_bytes, byte_count);
         xfer->xferred_bytes += byte_count;
@@ -1289,7 +1297,9 @@ static void handle_channel_irq(uint8_t rhport, bool in_isr) {
 
       if (is_done) {
         const uint8_t ep_addr = tu_edpt_addr(hcchar_bm.ep_num, hcchar_bm.ep_dir);
-        hcd_event_xfer_complete(hcchar_bm.dev_addr, ep_addr, xfer->xferred_bytes, xfer->result, in_isr);
+        // DMA mode or no data packet seen: fall back to the completion time
+        const uint32_t ts = xfer->rx_timestamped ? xfer->rx_timestamp : tuh_rx_timestamp_cb(rhport);
+        hcd_event_xfer_complete_ts(hcchar_bm.dev_addr, ep_addr, xfer->xferred_bytes, xfer->result, ts, in_isr);
         channel_dealloc(dwc2, ch_id);
       }
     }
