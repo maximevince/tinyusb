@@ -80,6 +80,7 @@ typedef struct {
       uint8_t ep_addr;
       uint8_t result;
       uint32_t len;
+      uint32_t timestamp; // from tuh_rx_timestamp_cb(), 0 if the HCD does not provide one
     } xfer_complete;
 
     // FUNC_CALL
@@ -191,6 +192,9 @@ bool hcd_edpt_clear_stall(uint8_t rhport, uint8_t dev_addr, uint8_t ep_addr);
 // needed topology info to carry out its work
 extern void hcd_devtree_get_info(uint8_t dev_addr, hcd_devtree_info_t* devtree_info);
 
+// Timestamp source for received IN data (application callback, weak default in usbh.c), see usbh.h
+extern uint32_t tuh_rx_timestamp_cb(uint8_t rhport);
+
 //------------- Event API -------------//
 
 // Called by HCD to notify stack
@@ -220,9 +224,10 @@ void hcd_event_device_remove(uint8_t rhport, bool in_isr) {
   hcd_event_handler(&event, in_isr);
 }
 
-// Helper to send USB transfer event
+// Helper to send USB transfer event, with the timestamp of the received data
 TU_ATTR_ALWAYS_INLINE static inline
-void hcd_event_xfer_complete(uint8_t dev_addr, uint8_t ep_addr, uint32_t xferred_bytes, xfer_result_t result, bool in_isr) {
+void hcd_event_xfer_complete_ts(uint8_t dev_addr, uint8_t ep_addr, uint32_t xferred_bytes, xfer_result_t result,
+                                uint32_t timestamp, bool in_isr) {
   hcd_event_t event = {
     .rhport   = 0, // TODO correct rhport
     .event_id = HCD_EVENT_XFER_COMPLETE,
@@ -231,8 +236,15 @@ void hcd_event_xfer_complete(uint8_t dev_addr, uint8_t ep_addr, uint32_t xferred
   event.xfer_complete.ep_addr = ep_addr;
   event.xfer_complete.result = result;
   event.xfer_complete.len = xferred_bytes;
+  event.xfer_complete.timestamp = timestamp;
 
   hcd_event_handler(&event, in_isr);
+}
+
+// Helper to send USB transfer event
+TU_ATTR_ALWAYS_INLINE static inline
+void hcd_event_xfer_complete(uint8_t dev_addr, uint8_t ep_addr, uint32_t xferred_bytes, xfer_result_t result, bool in_isr) {
+  hcd_event_xfer_complete_ts(dev_addr, ep_addr, xferred_bytes, result, 0, in_isr);
 }
 
 #ifdef __cplusplus

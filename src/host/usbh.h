@@ -124,6 +124,11 @@ TU_ATTR_WEAK void tuh_umount_cb(uint8_t daddr);
 // Invoked when there is a new usb event, which need to be processed by tuh_task()/tuh_task_ext()
 void tuh_event_hook_cb(uint8_t rhport, uint32_t eventid, bool in_isr);
 
+// Invoked from the HCD interrupt handler when an IN transfer receives its first data packet (or, if the HCD
+// cannot tell, when the transfer completes). Return a timestamp in any unit; it is carried with the transfer
+// complete event and readable with tuh_xfer_timestamp(). Default returns 0.
+uint32_t tuh_rx_timestamp_cb(uint8_t rhport);
+
 //--------------------------------------------------------------------+
 // APPLICATION API
 //--------------------------------------------------------------------+
@@ -133,6 +138,10 @@ void tuh_event_hook_cb(uint8_t rhport, uint32_t eventid, bool in_isr);
 // - cfg_id   : configure ID (TBD)
 // - cfg_param: configure data, structure depends on the ID
 bool tuh_configure(uint8_t rhport, uint32_t cfg_id, const void* cfg_param);
+
+// Timestamp (from tuh_rx_timestamp_cb) of the transfer whose completion is being processed.
+// Only valid inside transfer complete callbacks (class driver xfer_cb and the callbacks they invoke).
+uint32_t tuh_xfer_timestamp(void);
 
 // New API to replace tuh_init() to init host stack on specific roothub port
 bool tuh_rhport_init(uint8_t rhport, const tusb_rhport_init_t* rh_init);

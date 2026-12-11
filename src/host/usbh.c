@@ -73,6 +73,18 @@ TU_ATTR_WEAK void tuh_event_hook_cb(uint8_t rhport, uint32_t eventid, bool in_is
   (void) rhport; (void) eventid; (void) in_isr;
 }
 
+TU_ATTR_WEAK uint32_t tuh_rx_timestamp_cb(uint8_t rhport) {
+  (void) rhport;
+  return 0;
+}
+
+// timestamp of the transfer complete event currently being dispatched
+static uint32_t _usbh_xfer_timestamp;
+
+uint32_t tuh_xfer_timestamp(void) {
+  return _usbh_xfer_timestamp;
+}
+
 TU_ATTR_WEAK bool hcd_dcache_clean(const void* addr, uint32_t data_size) {
   (void) addr; (void) data_size;
   return false;
@@ -585,6 +597,7 @@ void tuh_task_ext(uint32_t timeout_ms, bool in_isr) {
         uint8_t const ep_dir = (uint8_t) tu_edpt_dir(ep_addr);
 
         TU_LOG_USBH("on EP %02X with %u bytes: %s\r\n", ep_addr, (unsigned int) event.xfer_complete.len, tu_str_xfer_result[event.xfer_complete.result]);
+        _usbh_xfer_timestamp = event.xfer_complete.timestamp;
 
         if (event.dev_addr == 0) {
           // device 0 only has control endpoint
